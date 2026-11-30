@@ -2,6 +2,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from urllib.parse import parse_qsl, urlsplit
 from unittest.mock import patch
 
 import app as webapp
@@ -345,12 +346,101 @@ class NutriTrackTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json, [])
 
+    def test_usda_search_uses_documented_get_parameters_and_parses_results(self):
+        import os
+
+        mock_response = unittest.mock.Mock()
+        mock_response.status_code = 200
+        mock_response.json.return_value = {
+            "foods": [{
+                "fdcId": 101,
+                "description": "Egg, whole, raw",
+                "dataType": "Foundation",
+                "foodNutrients": [
+                    {"nutrientId": 1008, "value": 143},
+                    {"nutrientId": 1003, "value": 12.6},
+                    {"nutrientId": 1005, "value": 0.7},
+                    {"nutrientId": 1004, "value": 9.5},
+                ],
+                "foodMeasures": [{"gramWeight": 50, "disseminationText": "1 large"}],
+            }],
+        }
+        secret_key = "unit-test-usda-key"
+        with patch.dict(os.environ, {"USDA_API_KEY": secret_key}):
+            with patch.object(webapp.requests, "get", return_value=mock_response) as get:
+                results = webapp.search_usda_foods("egg", limit=6)
+
+        args, kwargs = get.call_args
+        self.assertEqual(args[0], "https://api.nal.usda.gov/fdc/v1/foods/search")
+        self.assertEqual(kwargs["timeout"], 6)
+        self.assertEqual(kwargs["params"][0], ("api_key", secret_key))
+        prepared = webapp.requests.Request("GET", args[0], params=kwargs["params"]).prepare()
+        query_params = parse_qsl(urlsplit(prepared.url).query, keep_blank_values=True)
+        self.assertEqual(dict(query_params)["query"], "egg")
+        self.assertEqual(dict(query_params)["pageSize"], "6")
+        self.assertEqual(
+            [value for name, value in query_params if name == "dataType"],
+            ["Foundation", "SR Legacy", "Survey (FNDDS)"],
+        )
+        self.assertEqual(dict(query_params)["api_key"], secret_key)
+        self.assertEqual(results[0]["fdc_id"], 101)
+        self.assertEqual(results[0]["name"], "Egg, whole, raw")
+        self.assertEqual(results[0]["calories"], 143)
+        self.assertEqual(results[0]["portions"], [{"label": "1 large", "grams": 50}])
+
+    def test_usda_400_logs_sanitized_status_and_limited_body(self):
+        import os
+
+        secret_key = "unit-test-usda-secret"
+        mock_response = unittest.mock.Mock()
+        mock_response.status_code = 400
+        mock_response.text = (
+            f'{{"message":"Invalid search for egg", "api_key":"{secret_key}", '
+            f'"url":"https://api.nal.usda.gov/fdc/v1/foods/search?api_key={secret_key}"}}'
+            + ("x" * 1500)
+        )
+        with patch.dict(os.environ, {"USDA_API_KEY": secret_key}):
+            with patch.object(webapp.requests, "get", return_value=mock_response):
+                with self.assertLogs(webapp.app.logger, level="WARNING") as captured:
+                    self.assertEqual(webapp.search_usda_foods("egg"), [])
+
+        logged = "\n".join(captured.output)
+        self.assertIn("HTTP 400", logged)
+        self.assertIn("response body", logged)
+        self.assertNotIn(secret_key, logged)
+        self.assertNotIn("egg", logged)
+        self.assertNotIn("https://", logged)
+        self.assertLess(len(logged), 1200)
+
+    def test_usda_search_invalid_json_and_transport_failures_are_safe(self):
+        import os
+
+        with patch.dict(os.environ, {"USDA_API_KEY": "unit-test-usda-secret"}):
+            bad_json = unittest.mock.Mock(status_code=200)
+            bad_json.json.side_effect = ValueError("invalid json")
+            with patch.object(webapp.requests, "get", return_value=bad_json):
+                self.assertEqual(webapp.search_usda_foods("invalid-json-case"), [])
+            with patch.object(
+                webapp.requests, "get",
+                side_effect=webapp.requests.Timeout("timeout"),
+            ):
+                self.assertEqual(webapp.search_usda_foods("timeout-case"), [])
+            with patch.object(
+                webapp.requests, "get",
+                side_effect=webapp.requests.HTTPError(
+                    "failed https://api.nal.usda.gov/fdc/v1/foods/search?api_key=unit-test-usda-secret"
+                ),
+            ):
+                with self.assertLogs(webapp.app.logger, level="WARNING") as captured:
+                    self.assertEqual(webapp.search_usda_foods("request-error-case"), [])
+        self.assertNotIn("unit-test-usda-secret", "\n".join(captured.output))
+
     def test_usda_timeout_and_malformed_response_are_handled(self):
         with patch.dict("os.environ", {"USDA_API_KEY": "test-key"}):
             with patch.object(webapp.requests, "get", side_effect=webapp.requests.Timeout("timeout")):
                 self.assertEqual(webapp.search_usda_foods("apple"), [])
             malformed = unittest.mock.Mock()
-            malformed.raise_for_status.return_value = None
+            malformed.status_code = 200
             malformed.json.return_value = ["unexpected"]
             with patch.object(webapp.requests, "get", return_value=malformed):
                 self.assertEqual(webapp.search_usda_foods("pear"), [])

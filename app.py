@@ -2,6 +2,7 @@ import os
 import copy
 import hmac
 import math
+import re
 import secrets
 import sqlite3
 import time
@@ -735,6 +736,22 @@ def dashboard():
         meal_nutrition=meal_nutrition,
     )
 
+def _sanitize_usda_error_body(body, api_key, search_query, max_length=1000):
+    """Keep diagnostics useful without recording credentials or user queries."""
+    text = str(body or "")
+    if api_key:
+        text = text.replace(api_key, "[REDACTED]")
+    if search_query:
+        text = re.sub(re.escape(search_query), "[SEARCH TERM REDACTED]", text, flags=re.IGNORECASE)
+    text = re.sub(
+        r"(?i)(api[_-]?key|access[_-]?token|token|secret|authorization)(\s*[=:]\s*|\"\s*:\s*\")([^,\s\"'&}]+)",
+        r"\1\2[REDACTED]",
+        text,
+    )
+    text = re.sub(r"https?://[^\s\"'<>]+", "[URL REDACTED]", text)
+    return text[:max_length]
+
+
 def search_usda_foods(query, limit=8):
     """Search USDA FoodData Central without modifying the local database.
 
@@ -753,17 +770,40 @@ def search_usda_foods(query, limit=8):
     if cached and cached[0] > now:
         return copy.deepcopy(cached[1])
     url = "https://api.nal.usda.gov/fdc/v1/foods/search"
+    params = [
+        ("api_key", api_key),
+        ("query", query),
+        ("pageSize", limit),
+        ("dataType", "Foundation"),
+        ("dataType", "SR Legacy"),
+        ("dataType", "Survey (FNDDS)"),
+    ]
     try:
-        response = requests.get(
-            url,
-            params={"api_key": api_key, "query": query, "pageSize": limit,
-                    "dataType": ["Foundation", "SR Legacy", "Survey (FNDDS)"]},
-            timeout=6,
+        response = requests.get(url, params=params, timeout=6)
+    except requests.Timeout:
+        app.logger.warning("USDA food search timed out")
+        return []
+    except requests.RequestException as error:
+        app.logger.warning("USDA food search request failed (%s)", type(error).__name__)
+        return []
+
+    if not 200 <= response.status_code < 300:
+        safe_body = _sanitize_usda_error_body(
+            response.text, api_key, query,
         )
-        response.raise_for_status()
+        app.logger.warning(
+            "USDA food search returned HTTP %s; response body: %s",
+            response.status_code,
+            safe_body,
+        )
+        return []
+    try:
         data = response.json()
-    except (requests.RequestException, ValueError):
-        app.logger.exception("USDA food search failed")
+    except ValueError:
+        app.logger.warning(
+            "USDA food search returned invalid JSON (HTTP %s)",
+            response.status_code,
+        )
         return []
 
     if not isinstance(data, dict) or not isinstance(data.get("foods", []), list):
