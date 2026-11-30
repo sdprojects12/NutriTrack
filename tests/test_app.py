@@ -22,11 +22,11 @@ class NutriTrackTests(unittest.TestCase):
 
     def tearDown(self):
         self.client = None
-        webapp.app.config.update(DATABASE=self.old_db, TESTING=self.old_testing)
         import gc
         gc.collect()
         with webapp.app.app_context():
             webapp.close_db()
+        webapp.app.config.update(DATABASE=self.old_db, TESTING=self.old_testing)
         self.temp.cleanup()
 
     def token(self, path="/signup"):
@@ -51,10 +51,24 @@ class NutriTrackTests(unittest.TestCase):
         token = self.token("/profile")
         ids = allergy_ids or [str(self.allergy_id("No Known Allergies"))]
         data = {
-            "_csrf_token": token, "age": "30", "height_cm": "170", "weight_kg": "65",
+            "_csrf_token": token, "name": "Test Person", "age": "30", "height_cm": "170", "weight_kg": "65",
             "dietary_preference": diet, "general_goal": "General Health", "allergies": ids,
         }
         return self.client.post("/profile", data=data)
+
+    def profile_data(self, **updates):
+        data = {
+            "_csrf_token": self.token("/profile"), "name": "Test Person", "age": "30",
+            "height_cm": "170", "weight_kg": "65", "dietary_preference": "Vegan",
+            "general_goal": "General Health", "allergies": [str(self.allergy_id("No Known Allergies"))],
+        }
+        data.update(updates)
+        return data
+
+    def db_value(self, query, params=()):
+        import sqlite3
+        with sqlite3.connect(self.db_path) as conn:
+            return conn.execute(query, params).fetchone()[0]
 
     def allergy_id(self, name):
         import sqlite3
@@ -101,6 +115,90 @@ class NutriTrackTests(unittest.TestCase):
         self.assertEqual(response.status_code, 302)
         self.assertEqual(self.client.get("/dashboard").status_code, 200)
 
+    def test_profile_account_name_validation_and_readonly_email(self):
+        self.signup_and_login()
+        self.complete_profile()
+        email_before = self.db_value("SELECT email FROM users WHERE id=1")
+        response = self.client.post("/profile", data=self.profile_data(name="  New Name  "))
+        self.assertEqual(response.status_code, 302)
+        self.assertIn(b"New Name", self.client.get("/profile").data)
+        self.assertEqual(self.db_value("SELECT name FROM users WHERE id=1"), "New Name")
+        self.assertEqual(self.db_value("SELECT email FROM users WHERE id=1"), email_before)
+        for invalid_name, message in [("   ", b"Display name is required"), ("x" * 121, b"120 characters")]:
+            response = self.client.post("/profile", data=self.profile_data(name=invalid_name))
+            self.assertEqual(response.status_code, 200)
+            self.assertIn(message, response.data)
+
+    def test_profile_invalid_allergy_submissions_preserve_database_values(self):
+        self.signup_and_login()
+        self.complete_profile([str(self.allergy_id("Peanut"))], diet="Vegan")
+        before = self.db_value("SELECT dietary_preference FROM profiles WHERE user_id=1")
+        for ids in [["999999"], ["not-an-id"], [str(self.allergy_id("Peanut")), str(self.allergy_id("No Known Allergies"))]]:
+            response = self.client.post("/profile", data=self.profile_data(dietary_preference="Non-Vegetarian", allergies=ids))
+            self.assertEqual(response.status_code, 200)
+            self.assertTrue(any(text in response.data for text in (b"valid allergy", b"No Known Allergies")))
+            self.assertEqual(self.db_value("SELECT dietary_preference FROM profiles WHERE user_id=1"), before)
+            self.assertEqual(self.db_value("SELECT allergen_id FROM user_allergies WHERE user_id=1"), self.allergy_id("Peanut"))
+
+    def test_profile_update_rolls_back_when_allergy_insert_fails(self):
+        import sqlite3
+        self.signup_and_login()
+        self.complete_profile([str(self.allergy_id("Peanut"))], diet="Vegan")
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute("CREATE TRIGGER reject_profile_allergy BEFORE INSERT ON user_allergies BEGIN SELECT RAISE(ABORT, 'test failure'); END")
+            conn.commit()
+        finally:
+            conn.close()
+        response = self.client.post("/profile", data=self.profile_data(name="Changed", dietary_preference="Non-Vegetarian", allergies=[str(self.allergy_id("Dairy"))]))
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b"could not be saved", response.data)
+        self.assertIn(b'id="account-name" name="name" maxlength="120" required value="Test Person"', response.data)
+        self.assertNotIn(b'value="Changed"', response.data)
+        self.assertIn(b'<option value="Vegan" selected>Vegan</option>', response.data)
+        self.assertNotIn(b'<option value="Non-Vegetarian" selected>Non-Vegetarian</option>', response.data)
+        self.assertRegex(
+            response.data,
+            rb'name="allergies" value="' + str(self.allergy_id("Peanut")).encode() + rb'"\s+[^>]*checked',
+        )
+        self.assertNotRegex(
+            response.data,
+            rb'name="allergies" value="' + str(self.allergy_id("Dairy")).encode() + rb'"\s+[^>]*checked',
+        )
+        import sqlite3
+        conn = sqlite3.connect(self.db_path)
+        try:
+            self.assertEqual(conn.execute("SELECT name FROM users WHERE id=1").fetchone()[0], "Test Person")
+            self.assertEqual(conn.execute("SELECT dietary_preference FROM profiles WHERE user_id=1").fetchone()[0], "Vegan")
+            self.assertEqual(conn.execute("SELECT allergen_id FROM user_allergies WHERE user_id=1").fetchone()[0], self.allergy_id("Peanut"))
+        finally:
+            conn.close()
+
+    def test_profile_changes_persist_after_logout_and_login(self):
+        self.signup_and_login()
+        self.complete_profile()
+        response = self.client.post("/profile", data=self.profile_data(name="Persisted", dietary_preference="Non-Vegetarian", allergies=[str(self.allergy_id("Peanut")), str(self.allergy_id("Dairy"))]))
+        self.assertEqual(response.status_code, 302)
+        self.client.post("/logout", data={"_csrf_token": self.token("/profile")})
+        token = self.token("/login")
+        self.client.post("/login", data={"_csrf_token": token, "email": "person@example.test", "password": "password123"})
+        page = self.client.get("/profile")
+        self.assertIn(b"Persisted", page.data)
+        self.assertIn(b"Non-Vegetarian", page.data)
+        self.assertEqual(self.db_value("SELECT COUNT(*) FROM user_allergies WHERE user_id=1"), 2)
+
+    def test_google_link_status_is_read_without_changing_identity(self):
+        import sqlite3
+        self.signup_and_login()
+        self.complete_profile()
+        page = self.client.get("/profile")
+        self.assertIn(b"No Google account is linked", page.data)
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("INSERT INTO user_identities(user_id, provider, provider_subject) VALUES(1, 'google', 'private-subject')")
+        page = self.client.get("/profile")
+        self.assertIn(b"A Google account is linked", page.data)
+        self.assertNotIn(b"private-subject", page.data)
+
     def test_local_search_filters_saved_allergens(self):
         self.signup_and_login()
         self.complete_profile([str(self.allergy_id("Peanut"))], diet="Non-Vegetarian")
@@ -114,6 +212,32 @@ class NutriTrackTests(unittest.TestCase):
         response = self.client.get("/suggestions")
         self.assertEqual(response.status_code, 200)
         self.assertNotIn(b"Peanut Chaat", response.data)
+
+    def test_profile_preference_and_allergy_changes_apply_to_suggestions(self):
+        self.signup_and_login()
+        self.complete_profile([str(self.allergy_id("Peanut"))], diet="Vegan")
+        self.assertNotIn(b"Peanut Chaat", self.client.get("/suggestions").data)
+        self.client.post("/profile", data=self.profile_data(dietary_preference="Non-Vegetarian", allergies=[str(self.allergy_id("No Known Allergies"))]))
+        suggestions = self.client.get("/suggestions")
+        self.assertIn(b"Peanut Chaat", suggestions.data)
+
+    def test_profile_preference_and_allergy_changes_apply_to_local_and_usda_search(self):
+        self.signup_and_login()
+        self.complete_profile([str(self.allergy_id("Peanut"))], diet="Vegan")
+        self.assertTrue(all("peanut" not in food["name"].lower() for food in self.client.get("/api/foods/search?q=peanut").json))
+        candidates = [
+            {"fdc_id": 991, "name": "Chicken rice", "allergens": "", "ingredients": "chicken, rice"},
+            {"fdc_id": 992, "name": "Peanut butter", "allergens": "peanuts", "ingredients": "peanuts"},
+        ]
+        with patch.object(webapp, "search_usda_foods", return_value=candidates):
+            restricted = self.client.get("/api/foods/search?source=usda&q=food")
+            self.assertEqual(restricted.json, [])
+            self.client.post("/profile", data=self.profile_data(dietary_preference="Non-Vegetarian", allergies=[str(self.allergy_id("No Known Allergies"))]))
+            unrestricted = self.client.get("/api/foods/search?source=usda&q=food")
+            self.assertEqual([food["fdc_id"] for food in unrestricted.json], [991, 992])
+        self.client.post("/profile", data=self.profile_data(dietary_preference="Non-Vegetarian", allergies=[str(self.allergy_id("Peanut"))]))
+        with patch.object(webapp, "search_usda_foods", return_value=candidates):
+            self.assertEqual([food["fdc_id"] for food in self.client.get("/api/foods/search?source=usda&q=food").json], [991])
 
     def test_google_identity_schema_and_oauth_configuration(self):
         import sqlite3
@@ -150,7 +274,7 @@ class NutriTrackTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual([food["fdc_id"] for food in response.json], [2, 4])
         self.assertTrue(all(food["allergy_check"] for food in response.json))
-        self.assertIn("verify the product label", response.json[0]["allergy_note"])
+        self.assertIn("check the product label", response.json[0]["allergy_note"])
 
     def test_usda_allergy_scan_uses_ingredients_and_word_boundaries(self):
         self.assertFalse(webapp.usda_allergens_clear(

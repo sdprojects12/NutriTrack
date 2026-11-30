@@ -591,6 +591,9 @@ a:focus-visible {
 .profile-section .section-title { margin-bottom: 4px; }
 .profile-section .section-sub { margin-bottom: 0; }
 .profile-section-allergies { margin-top: 28px; }
+.profile-google-section { margin-top: 20px; }
+.inline-error { margin: 8px 0 0; color: var(--danger); font-size: 13px; }
+.inline-error[hidden] { display: none; }
 
 .field-group {
   display: grid;

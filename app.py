@@ -482,6 +482,10 @@ def profile():
     user_profile = db.execute(
         "SELECT * FROM profiles WHERE user_id = ?", (user_id,)
     ).fetchone()
+    if user_profile is None:
+        db.execute("INSERT INTO profiles (user_id) VALUES (?)", (user_id,))
+        db.commit()
+        user_profile = db.execute("SELECT * FROM profiles WHERE user_id = ?", (user_id,)).fetchone()
     all_allergies = db.execute(
         "SELECT id, name FROM allergens ORDER BY name"
     ).fetchall()
@@ -495,26 +499,36 @@ def profile():
         "SELECT id FROM allergens WHERE name = ?", (NO_ALLERGY_LABEL,)
     ).fetchone()
     no_allergy_id = no_allergy_row["id"] if no_allergy_row else None
+    identity_table_exists = google_identity_table_exists(db)
+    google_linked = False
+    if identity_table_exists:
+        google_linked = db.execute(
+            "SELECT 1 FROM user_identities WHERE user_id = ? AND provider = 'google'",
+            (user_id,),
+        ).fetchone() is not None
+    display_name = g.user["name"]
 
     if request.method == "POST":
+        save_failed = False
         age_raw = request.form.get("age", "").strip()
         height_raw = request.form.get("height_cm", "").strip()
         weight_raw = request.form.get("weight_kg", "").strip()
         dietary_preference = request.form.get("dietary_preference", "")
         general_goal = request.form.get("general_goal", "").strip()
         submitted_allergy_ids = request.form.getlist("allergies")
-
-        # If "No Known Allergies" was checked alongside real allergies
-        # (e.g. JS disabled), the sentinel wins and the rest are dropped.
-        if no_allergy_id is not None and str(no_allergy_id) in submitted_allergy_ids:
-            submitted_allergy_ids = [str(no_allergy_id)]
+        display_name = request.form.get("name", "").strip()
 
         error = None
         age_val = height_val = weight_val = None
 
-        if not age_raw:
+        if not display_name:
+            error = "Display name is required."
+        elif len(display_name) > 120:
+            error = "Display name must be 120 characters or fewer."
+
+        if error is None and not age_raw:
             error = "Age is required."
-        else:
+        elif error is None:
             try:
                 age_val = int(age_raw)
                 if not (MINIMUM_USER_AGE <= age_val <= 120):
@@ -560,50 +574,73 @@ def profile():
             valid_allergy_ids = {row["id"] for row in all_allergies}
             if error is None and not submitted_ids.issubset(valid_allergy_ids):
                 error = "Please choose valid allergy options."
+            if error is None and no_allergy_id in submitted_ids and len(submitted_ids) != 1:
+                error = 'Choose "No Known Allergies" by itself, or select specific allergies.'
 
         if error is None:
-            db.execute(
-                """UPDATE profiles
-                   SET age = ?, height_cm = ?, weight_kg = ?,
-                       dietary_preference = ?, general_goal = ?,
-                       updated_at = CURRENT_TIMESTAMP
-                   WHERE user_id = ?""",
-                (age_val, height_val, weight_val, dietary_preference,
-                 general_goal, user_id),
-            )
-            db.execute("DELETE FROM user_allergies WHERE user_id = ?", (user_id,))
-            for allergy_id in submitted_ids:
-                db.execute(
-                    "INSERT INTO user_allergies (user_id, allergen_id) VALUES (?, ?)",
-                    (user_id, allergy_id),
-                )
-            db.commit()
+            try:
+                with db:
+                    db.execute(
+                        """UPDATE profiles
+                           SET age = ?, height_cm = ?, weight_kg = ?,
+                               dietary_preference = ?, general_goal = ?,
+                               updated_at = CURRENT_TIMESTAMP
+                           WHERE user_id = ?""",
+                        (age_val, height_val, weight_val, dietary_preference,
+                         general_goal, user_id),
+                    )
+                    db.execute("UPDATE users SET name = ? WHERE id = ?", (display_name, user_id))
+                    db.execute("DELETE FROM user_allergies WHERE user_id = ?", (user_id,))
+                    for allergy_id in submitted_ids:
+                        db.execute(
+                            "INSERT INTO user_allergies (user_id, allergen_id) VALUES (?, ?)",
+                            (user_id, allergy_id),
+                        )
+            except sqlite3.Error:
+                db.rollback()
+                save_failed = True
+                app.logger.exception("Profile update failed for user %s", user_id)
+                flash("Your profile could not be saved. Your previous settings are still in place; please try again.", "error")
+                user_profile = db.execute("SELECT * FROM profiles WHERE user_id = ?", (user_id,)).fetchone()
+                selected_allergy_ids = {
+                    row["allergen_id"] for row in db.execute(
+                        "SELECT allergen_id FROM user_allergies WHERE user_id = ?", (user_id,)
+                    ).fetchall()
+                }
+                display_name = g.user["name"]
+            else:
+                if not was_complete:
+                    flash("Profile completed! Welcome to NutriTrack.", "success")
+                    return redirect(url_for("dashboard"))
+                flash("Profile updated successfully.", "success")
+                return redirect(url_for("profile"))
 
-            if not was_complete:
-                flash("Profile completed! Welcome to NutriTrack.", "success")
-                return redirect(url_for("dashboard"))
-            flash("Profile updated successfully.", "success")
-            return redirect(url_for("profile"))
-
-        flash(error, "error")
-        # Re-display exactly what the user submitted rather than the
-        # stale DB values, so a validation error doesn't wipe their input.
-        user_profile = {
-            "age": age_raw,
-            "height_cm": height_raw,
-            "weight_kg": weight_raw,
-            "dietary_preference": dietary_preference,
-            "general_goal": general_goal,
-        }
-        selected_allergy_ids = {
-            int(i) for i in submitted_allergy_ids if str(i).isdigit()
-        }
+        if error is not None:
+            flash(error, "error")
+        if not save_failed:
+            # Re-display submitted values after validation errors so the user
+            # does not have to re-enter them. On save failure, retain the
+            # previously saved values loaded after rollback above.
+            user_profile = {
+                "age": age_raw,
+                "height_cm": height_raw,
+                "weight_kg": weight_raw,
+                "dietary_preference": dietary_preference,
+                "general_goal": general_goal,
+            }
+            selected_allergy_ids = {
+                int(i) for i in submitted_allergy_ids if str(i).isdigit()
+            }
 
     return render_template(
         "profile.html",
         profile=user_profile,
         all_allergies=all_allergies,
         selected_allergy_ids=selected_allergy_ids,
+        display_name=display_name,
+        email=g.user["email"],
+        google_linked=google_linked,
+        identity_table_exists=identity_table_exists,
         dietary_preferences=DIETARY_PREFERENCES,
         general_goals=GENERAL_GOALS,
         no_allergy_label=NO_ALLERGY_LABEL,
@@ -986,7 +1023,7 @@ def api_food_search():
                 continue
 
             food["allergy_note"] = (
-                "No selected allergens detected in available USDA text; verify the product label"
+                "No selected allergens detected in available USDA text; check the product label"
                 if user_allergies else "Check the product label for allergen information"
             )
             filtered_results.append(food)
