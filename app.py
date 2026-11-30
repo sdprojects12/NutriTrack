@@ -1444,7 +1444,7 @@ def meal_history():
     return render_template("history.html", meals=meals, selected_date=selected_date)
 
 
-def get_filtered_recipe_suggestions(db, user_id, selected_type=""):
+def get_filtered_recipe_suggestions(db, user_id, selected_type="", search_query=""):
     profile_row = db.execute(
         "SELECT dietary_preference, general_goal FROM profiles WHERE user_id = ?", (user_id,)
     ).fetchone()
@@ -1461,12 +1461,22 @@ def get_filtered_recipe_suggestions(db, user_id, selected_type=""):
         if row["name"] != NO_ALLERGY_LABEL
     }
     placeholders = ",".join("?" * len(compatible_diets))
-    sql = f"SELECT * FROM recipes WHERE dietary_type IN ({placeholders})"
+    sql = f"""SELECT r.*, rc.ingredients AS catalog_ingredients,
+                      rc.calories AS catalog_calories,
+                      rc.protein_g AS catalog_protein_g,
+                      rc.carbohydrates_g AS catalog_carbohydrates_g,
+                      rc.fat_g AS catalog_fat_g
+               FROM recipes r LEFT JOIN recipe_catalog rc ON rc.recipe_id = r.id
+               WHERE r.dietary_type IN ({placeholders})"""
     params = list(compatible_diets)
     if selected_type:
-        sql += " AND meal_type = ?"
+        sql += " AND r.meal_type = ?"
         params.append(selected_type)
-    sql += " ORDER BY meal_type, name"
+    if search_query:
+        search_pattern = f"%{search_query.lower()}%"
+        sql += " AND (LOWER(r.name) LIKE ? OR LOWER(COALESCE(r.description, '')) LIKE ? OR LOWER(COALESCE(r.instructions, '')) LIKE ? OR LOWER(COALESCE(rc.ingredients, '')) LIKE ?)"
+        params.extend([search_pattern] * 4)
+    sql += " ORDER BY r.meal_type, r.name"
     candidates = db.execute(sql, params).fetchall()
 
     recipes = []
@@ -1526,14 +1536,29 @@ def get_filtered_recipe_suggestions(db, user_id, selected_type=""):
             fat += (item["fat_g"] or 0) * factor
 
         recipe_dict = dict(recipe)
-        recipe_dict["ingredients"] = ", ".join(ingredient_labels) if ingredient_labels else "Ingredient details need to be updated for this recipe."
+        recipe_dict["ingredients"] = (
+            ", ".join(ingredient_labels)
+            if ingredient_labels else recipe["catalog_ingredients"] or "Ingredient details are unavailable."
+        )
         recipe_dict["has_structured_ingredients"] = bool(recipe_items)
         recipe_dict["description"] = recipe["description"] or ""
         recipe_dict["instructions"] = recipe["instructions"] or ""
-        recipe_dict["calories"] = round(calories, 2) if has_nutrition else None
-        recipe_dict["protein"] = round(protein, 2) if has_nutrition else None
-        recipe_dict["carbs"] = round(carbs, 2) if has_nutrition else None
-        recipe_dict["fat"] = round(fat, 2) if has_nutrition else None
+        if has_nutrition:
+            recipe_dict["calories"] = round(calories, 2)
+            recipe_dict["protein"] = round(protein, 2)
+            recipe_dict["carbs"] = round(carbs, 2)
+            recipe_dict["fat"] = round(fat, 2)
+            recipe_dict["nutrition_estimated"] = False
+        elif recipe["catalog_calories"] is not None:
+            recipe_dict["calories"] = recipe["catalog_calories"]
+            recipe_dict["protein"] = recipe["catalog_protein_g"]
+            recipe_dict["carbs"] = recipe["catalog_carbohydrates_g"]
+            recipe_dict["fat"] = recipe["catalog_fat_g"]
+            recipe_dict["nutrition_estimated"] = True
+        else:
+            recipe_dict["calories"] = None
+            recipe_dict["protein"] = recipe_dict["carbs"] = recipe_dict["fat"] = None
+            recipe_dict["nutrition_estimated"] = False
         if not (recipe_allergens & user_allergy_names):
             recipes.append(recipe_dict)
     return recipes, dietary_preference, general_goal
@@ -1544,15 +1569,16 @@ def get_filtered_recipe_suggestions(db, user_id, selected_type=""):
 def suggestions():
     db = get_db()
     selected_type = request.args.get("type", "")
+    search_query = request.args.get("q", "").strip()[:100]
     if selected_type not in MEAL_TYPES:
         selected_type = ""
     recipes, dietary_preference, general_goal = get_filtered_recipe_suggestions(
-        db, g.user["id"], selected_type
+        db, g.user["id"], selected_type, search_query
     )
     return render_template(
         "suggestions.html", recipes=recipes, meal_types=MEAL_TYPES,
         selected_type=selected_type, dietary_preference=dietary_preference,
-        general_goal=general_goal,
+        general_goal=general_goal, search_query=search_query,
     )
 
 

@@ -17,6 +17,8 @@
 </head>
 <body>
 
+<a class="skip-link" href="#main-content">Skip to main content</a>
+
 {% if g.user %}
 <nav class="navbar">
   <div class="navbar-inner">
@@ -24,10 +26,10 @@
       <span class="brand-mark">NT</span> NutriTrack
     </a>
     <div class="nav-links">
-      <a href="{{ url_for('dashboard') }}" class="{{ 'active' if request.endpoint == 'dashboard' }}">Dashboard</a>
-      <a href="{{ url_for('meal_history') }}" class="{{ 'active' if request.endpoint == 'meal_history' }}">History</a>
-      <a href="{{ url_for('add_meal') }}" class="{{ 'active' if request.endpoint in ('add_meal', 'view_meal') }}">Add Meal</a>
-      <a href="{{ url_for('suggestions') }}" class="{{ 'active' if request.endpoint == 'suggestions' }}">Suggestions</a>
+      <a href="{{ url_for('dashboard') }}" class="{{ 'active' if request.endpoint == 'dashboard' }}" {% if request.endpoint == 'dashboard' %}aria-current="page"{% endif %}>Dashboard</a>
+      <a href="{{ url_for('meal_history') }}" class="{{ 'active' if request.endpoint == 'meal_history' }}" {% if request.endpoint == 'meal_history' %}aria-current="page"{% endif %}>History</a>
+      <a href="{{ url_for('add_meal') }}" class="{{ 'active' if request.endpoint in ('add_meal', 'view_meal') }}" {% if request.endpoint in ('add_meal', 'view_meal') %}aria-current="page"{% endif %}>Add Meal</a>
+      <a href="{{ url_for('suggestions') }}" class="{{ 'active' if request.endpoint == 'suggestions' }}" {% if request.endpoint == 'suggestions' %}aria-current="page"{% endif %}>Recipes</a>
     </div>
     <div class="nav-user">
       <a href="{{ url_for('profile') }}"
@@ -60,12 +62,12 @@
 </nav>
 {% endif %}
 
-<main class="page {{ 'page-center' if not g.user }}">
+<main id="main-content" class="page {{ 'page-center' if not g.user }}" tabindex="-1">
   {% with messages = get_flashed_messages(with_categories=true) %}
     {% if messages %}
       <div class="flash-stack">
         {% for category, message in messages %}
-          <div class="flash flash-{{ category }}">{{ message }}</div>
+          <div class="flash flash-{{ category }}" role="{{ 'alert' if category == 'error' else 'status' }}">{{ message }}</div>
         {% endfor %}
       </div>
     {% endif %}

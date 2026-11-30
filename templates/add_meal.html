@@ -23,8 +23,9 @@
     <h2 class="section-title">Search foods</h2>
     <div class="food-search">
       <label class="sr-only" for="food-search-input">Search foods</label>
-      <input type="text" id="food-search-input" placeholder="Search e.g. rice, dal, paneer..." autocomplete="off">
+      <input type="search" id="food-search-input" placeholder="Search e.g. rice, dal, paneer..." autocomplete="off" aria-describedby="food-search-hint">
     </div>
+    <p id="food-search-hint" class="field-hint">Search by food name. Results show local foods and USDA matches when available.</p>
     <p id="food-search-status" class="search-status" aria-live="polite"></p>
     <div id="search-results" class="search-results"></div>
 
@@ -61,6 +62,7 @@
       <button type="submit" id="save-meal-btn" class="btn btn-primary" disabled>Save Meal</button>
       <a href="{{ url_for('dashboard') }}" class="btn btn-ghost">Cancel</a>
     </div>
+    <p id="meal-form-error" class="inline-error" role="alert" hidden></p>
   </form>
 </div>
 
@@ -215,6 +217,7 @@
       qtyInput.max = '50';
       qtyInput.step = '0.25';
       qtyInput.value = item.quantity;
+      qtyInput.required = true;
       qtyInput.className = 'qty-input';
       tdQty.appendChild(qtyInput);
       tr.appendChild(tdQty);
@@ -277,7 +280,7 @@
     var q = searchInput.value.trim();
     if (q.length < 2) {
       resultsEl.innerHTML = '';
-      searchStatusEl.textContent = '';
+      searchStatusEl.textContent = q ? 'Enter at least 2 characters to search.' : '';
       return;
     }
     searchStatusEl.textContent = 'Searching local foods and USDA…';
@@ -329,15 +332,23 @@
   });
 
   form.addEventListener('submit', function (e) {
+    var validationMessage = document.getElementById('meal-form-error');
+    validationMessage.hidden = true;
+    validationMessage.textContent = '';
     if (!selected.length) {
       e.preventDefault();
-      alert('Add at least one food before saving.');
+      validationMessage.textContent = 'Add at least one food before saving.';
+      validationMessage.hidden = false;
+      searchInput.focus();
       return;
     }
     var invalid = selected.some(function (item) { return !(item.quantity > 0); });
     if (invalid) {
       e.preventDefault();
-      alert('Quantities must be greater than 0.');
+      validationMessage.textContent = 'Each quantity must be greater than 0.';
+      validationMessage.hidden = false;
+      var invalidQuantity = form.querySelector('.qty-input:invalid');
+      if (invalidQuantity) invalidQuantity.focus();
       return;
     }
     hiddenInputsEl.innerHTML = '';

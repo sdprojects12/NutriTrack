@@ -1,18 +1,30 @@
 {% extends 'base.html' %}
-{% block title %}Suggestions · NutriTrack{% endblock %}
+{% block title %}Recipes · NutriTrack{% endblock %}
 {% block content %}
 <div class="page-header">
   <div>
-    <h1>Meal suggestions</h1>
-    <p class="page-subtitle">Recipes matching your {{ dietary_preference }} preference and allergies.</p>
+    <h1>Indian recipes</h1>
+    <p class="page-subtitle">Browse the local Indian recipe collection, filtered for your {{ dietary_preference }} preference and saved allergies.</p>
   </div>
 </div>
 
-<div class="filter-bar">
-  <a href="{{ url_for('suggestions') }}" class="filter-pill {{ 'active' if not selected_type }}">All</a>
+<form method="get" action="{{ url_for('suggestions') }}" class="recipe-search-form" role="search">
+  <label class="sr-only" for="recipe-search">Search recipes or ingredients</label>
+  <input id="recipe-search" name="q" type="search" value="{{ search_query }}"
+         placeholder="Search recipes or ingredients..." maxlength="100" autocomplete="off">
+  {% if selected_type %}<input type="hidden" name="type" value="{{ selected_type }}">{% endif %}
+  <button class="btn btn-primary btn-sm" type="submit">Search</button>
+  {% if search_query %}<a class="btn btn-ghost btn-sm" href="{{ url_for('suggestions', type=selected_type) if selected_type else url_for('suggestions') }}">Clear</a>{% endif %}
+</form>
+
+<div class="recipe-results-toolbar">
+  <nav class="filter-bar" aria-label="Filter recipes by meal type">
+  <a href="{{ url_for('suggestions', q=search_query) if search_query else url_for('suggestions') }}" class="filter-pill {{ 'active' if not selected_type }}" {% if not selected_type %}aria-current="page"{% endif %}>All</a>
   {% for mt in meal_types %}
-  <a href="{{ url_for('suggestions', type=mt) }}" class="filter-pill {{ 'active' if selected_type == mt }}">{{ mt }}</a>
+  <a href="{{ url_for('suggestions', type=mt, q=search_query) if search_query else url_for('suggestions', type=mt) }}" class="filter-pill {{ 'active' if selected_type == mt }}" {% if selected_type == mt %}aria-current="page"{% endif %}>{{ mt }}</a>
   {% endfor %}
+  </nav>
+  <p class="recipe-result-count" aria-live="polite">{{ recipes|length }} {{ 'recipe' if recipes|length == 1 else 'recipes' }} found</p>
 </div>
 
 {% if recipes %}
@@ -24,11 +36,13 @@
       <span class="recipe-meal-badge">{{ recipe['meal_type'] }}</span>
     </div>
     <p class="recipe-description">{{ recipe['description'] }}</p>
-    <p class="recipe-section-label">Ingredients</p>
-    <p class="recipe-text">{{ recipe['ingredients'] }}</p>
-
-    <p class="recipe-section-label">Preparation</p>
-    <p class="recipe-text">{{ recipe['instructions'] }}</p>
+    <details class="recipe-details">
+      <summary>Ingredients and preparation</summary>
+      <p class="recipe-section-label">Ingredients</p>
+      <p class="recipe-text">{{ recipe['ingredients'] }}</p>
+      <p class="recipe-section-label">Preparation</p>
+      <p class="recipe-text">{{ recipe['instructions'] }}</p>
+    </details>
 
     {% if recipe['calories'] is not none %}
     <div class="recipe-nutrition">
@@ -37,8 +51,11 @@
       <div class="recipe-nutrition-item"><span class="recipe-nutrition-value">{{ recipe['carbs'] | round(1) }} g</span><span class="recipe-nutrition-label">Carbs</span></div>
       <div class="recipe-nutrition-item"><span class="recipe-nutrition-value">{{ recipe['fat'] | round(1) }} g</span><span class="recipe-nutrition-label">Fat</span></div>
     </div>
+    {% if recipe['nutrition_estimated'] %}
+    <p class="recipe-nutrition-note">Estimated nutrition per serving.</p>
+    {% endif %}
     {% else %}
-    <p class="recipe-text">Nutrition totals are unavailable until the recipe ingredients are structured.</p>
+    <p class="recipe-text">Nutrition totals are unavailable for this recipe.</p>
     {% endif %}
   </div>
   {% endfor %}
@@ -46,10 +63,8 @@
 {% else %}
 <div class="card placeholder-card">
   <h2>No matching recipes</h2>
-  <p>
-    Nothing fits your {{ dietary_preference }} preference and allergy list{{ ' for ' + selected_type if selected_type }} right now.
-    Try a different meal type filter.
-  </p>
+  <p>{% if search_query %}No recipes matched “{{ search_query }}”. Try another name or ingredient.{% else %}Nothing fits your {{ dietary_preference }} preference and allergy list{{ ' for ' + selected_type if selected_type }} right now. Try another meal type filter.{% endif %}</p>
+  {% if search_query %}<a class="btn btn-ghost btn-sm" href="{{ url_for('suggestions', type=selected_type) if selected_type else url_for('suggestions') }}">Clear search</a>{% endif %}
 </div>
 {% endif %}
 {% endblock %}

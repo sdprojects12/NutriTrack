@@ -65,13 +65,16 @@ Open http://127.0.0.1:5000. If you already have the local populated `nutritrack_
 
 USDA search degrades to an empty result when the key is absent, the service times out, or a response is malformed. Local INDB search remains available. Google callback URLs must use the deployment's HTTPS host and be registered in Google Cloud Console.
 
+The Recipes page uses NutriTrack's curated local Indian recipe catalog. Suggestions follow the user's saved dietary preference and allergies. Nutrition values are estimates per serving, and recipes display their ingredient lists and preparation instructions.
+
 ## Database safety and initialization
 
 - `schema.sql` is the sole canonical normalized **core schema** for new databases. It intentionally excludes tables owned by incremental migrations.
 - `scripts/init_db.py` creates a **new** database from `schema.sql`, applies every numbered migration in order inside transactions, records applied versions in `schema_migrations`, then imports INDB foods, allergy tags, and curated recipes. It refuses every existing destination.
-- Migrations `001_usda_meal_items.sql`, `002_google_identities.sql`, and `003_recipe_allergens.sql` are all required to bring the fresh core schema to the application's current schema. They use `IF NOT EXISTS`, and the migration ledger prevents duplicate application.
+- Migrations `001_usda_meal_items.sql` through `004_recipe_catalog_fields.sql` bring the fresh core schema to the application's current schema. They use a migration ledger to prevent duplicate application.
 - `schema_legacy_v1.sql`, `schema_v2_legacy_destructive.sql`, and `schema_v2_actual_snapshot.sql` are preserved historical references. The first two contain destructive rebuild statements; none are used by the application or initializer.
 - Curated allergies and recipes live in `scripts/reference_data.py`. There is no legacy seeder that writes to a hardcoded database.
+- New databases receive the complete curated recipe catalog during initialization. To update an existing database, run `python -m scripts.update_recipe_catalog --db PATH_TO_EXISTING_DATABASE`; this is an explicit, idempotent update of recipe rows and recipe catalog fields.
 - The existing `nutritrack.db`, `nutritrack_v2.db`, and all database backups are local-only and ignored by Git. Initialization does not inspect or update them.
 - INDB diet/allergy classification is inferred from food names. It is useful for filtering, not a guarantee of safety for severe allergies. USDA allergy checks also depend on source declarations.
 

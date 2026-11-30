@@ -247,12 +247,12 @@ class NutriTrackTests(unittest.TestCase):
             self.assertIn("recipe_allergens", names)
             self.assertIn("usda_meal_items", names)
             versions = [row[0] for row in conn.execute("SELECT version FROM schema_migrations ORDER BY version")]
-            self.assertEqual(versions, ["001_usda_meal_items.sql", "002_google_identities.sql", "003_recipe_allergens.sql"])
+            self.assertEqual(versions, ["001_usda_meal_items.sql", "002_google_identities.sql", "003_recipe_allergens.sql", "004_recipe_catalog_fields.sql"])
             apply_migrations(conn)
             conn.execute("DELETE FROM schema_migrations")
             conn.commit()
             apply_migrations(conn)
-            self.assertEqual(conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0], 3)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0], 4)
         import os
         if os.environ.get("GOOGLE_CLIENT_ID") and os.environ.get("GOOGLE_CLIENT_SECRET"):
             self.assertIsNotNone(webapp.oauth.create_client("google"))

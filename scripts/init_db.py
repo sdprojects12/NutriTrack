@@ -19,6 +19,7 @@ if str(ROOT) not in sys.path:
 
 from scripts.import_indb import load_foods_from_workbook
 from scripts.reference_data import ALLERGIES, RECIPES
+from scripts.recipe_catalog import seed_recipe_catalog
 
 MIGRATIONS_DIR = ROOT / "migrations"
 
@@ -83,6 +84,7 @@ def initialize(path: Path, workbook: Path) -> None:
         apply_migrations(connection)
         with connection:
             connection.executemany("INSERT INTO allergens(name) VALUES (?)", [(x,) for x in ALLERGIES])
+            seed_recipe_catalog(connection)
             source_id = connection.execute(
                 "INSERT INTO food_sources(name,version,url,description) VALUES(?,?,?,?)",
                 ("INDB", "2024_11", "https://www.anuvaad.org.in/indian-nutrient-databank/", "Indian Nutrient Databank export"),
@@ -121,16 +123,6 @@ def initialize(path: Path, workbook: Path) -> None:
                     allergen_id = connection.execute("SELECT id FROM allergens WHERE name=?", (allergen,)).fetchone()
                     if allergen_id:
                         connection.execute("INSERT OR IGNORE INTO food_allergens(food_id,allergen_id) VALUES(?,?)", (food_id, allergen_id[0]))
-            for recipe in RECIPES:
-                name, description, ingredients, instructions, meal_type, diet, _allergens, *_nutrition = recipe
-                recipe_id = connection.execute(
-                    "INSERT INTO recipes(name,description,instructions,meal_type,dietary_type) VALUES(?,?,?,?,?)",
-                    (name, description + "\nIngredients: " + ingredients, instructions, meal_type, diet),
-                ).lastrowid
-                for allergen in filter(None, _allergens.split(",")):
-                    allergen_id = connection.execute("SELECT id FROM allergens WHERE name=?", (allergen,)).fetchone()
-                    if allergen_id:
-                        connection.execute("INSERT INTO recipe_allergens(recipe_id,allergen_id) VALUES(?,?)", (recipe_id, allergen_id[0]))
         connection.execute("PRAGMA optimize")
     finally:
         connection.close()
