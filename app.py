@@ -1501,12 +1501,25 @@ def get_filtered_recipe_suggestions(db, user_id, selected_type="", search_query=
         if row["name"] != NO_ALLERGY_LABEL
     }
     placeholders = ",".join("?" * len(compatible_diets))
+    review_table_available = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='recipe_allergen_review'"
+    ).fetchone() is not None
+    review_column = (
+        "rar.reviewed AS allergen_metadata_reviewed"
+        if review_table_available else "0 AS allergen_metadata_reviewed"
+    )
+    review_join = (
+        "LEFT JOIN recipe_allergen_review rar ON rar.recipe_id = r.id"
+        if review_table_available else ""
+    )
     sql = f"""SELECT r.*, rc.ingredients AS catalog_ingredients,
+                      {review_column},
                       rc.calories AS catalog_calories,
                       rc.protein_g AS catalog_protein_g,
                       rc.carbohydrates_g AS catalog_carbohydrates_g,
                       rc.fat_g AS catalog_fat_g
                FROM recipes r LEFT JOIN recipe_catalog rc ON rc.recipe_id = r.id
+               {review_join}
                WHERE r.dietary_type IN ({placeholders})"""
     params = list(compatible_diets)
     if selected_type:
@@ -1599,9 +1612,10 @@ def get_filtered_recipe_suggestions(db, user_id, selected_type="", search_query=
             recipe_dict["calories"] = None
             recipe_dict["protein"] = recipe_dict["carbs"] = recipe_dict["fat"] = None
             recipe_dict["nutrition_estimated"] = False
-        if not (recipe_allergens & user_allergy_names):
+        metadata_reviewed = recipe["allergen_metadata_reviewed"] == 1
+        if (not user_allergy_names or metadata_reviewed) and not (recipe_allergens & user_allergy_names):
             recipes.append(recipe_dict)
-    return recipes, dietary_preference, general_goal
+    return recipes, dietary_preference, general_goal, review_table_available
 
 
 @app.route("/suggestions")
@@ -1612,13 +1626,14 @@ def suggestions():
     search_query = request.args.get("q", "").strip()[:100]
     if selected_type not in MEAL_TYPES:
         selected_type = ""
-    recipes, dietary_preference, general_goal = get_filtered_recipe_suggestions(
+    recipes, dietary_preference, general_goal, allergen_metadata_available = get_filtered_recipe_suggestions(
         db, g.user["id"], selected_type, search_query
     )
     return render_template(
         "suggestions.html", recipes=recipes, meal_types=MEAL_TYPES,
         selected_type=selected_type, dietary_preference=dietary_preference,
         general_goal=general_goal, search_query=search_query,
+        allergen_metadata_available=allergen_metadata_available,
     )
 
 

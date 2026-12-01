@@ -7,6 +7,8 @@ from unittest.mock import patch
 
 import app as webapp
 from scripts.init_db import apply_migrations, initialize
+from scripts.reference_data import RECIPES
+from scripts.recipe_catalog import seed_recipe_catalog
 
 
 class NutriTrackTests(unittest.TestCase):
@@ -214,6 +216,82 @@ class NutriTrackTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertNotIn(b"Peanut Chaat", response.data)
 
+    def test_curated_recipe_metadata_cleanup_and_catalogue_integrity(self):
+        self.assertEqual(len(RECIPES), 50)
+        self.assertEqual(len({record[0] for record in RECIPES}), 50)
+        recipes = {record[0]: record for record in RECIPES}
+        self.assertEqual(recipes["Vegetable Poha"][6], "Peanut,Mustard")
+        self.assertIn("Mustard", recipes["Masala Dosa"][6])
+        self.assertNotIn("chutney", recipes["Masala Dosa"][1].lower())
+        self.assertNotIn("chutney", recipes["Masala Dosa"][3].lower())
+        self.assertEqual(recipes["Paneer Butter Masala with Roti"][6], "Dairy,Gluten,Tree Nuts")
+        makhana = recipes["Roasted Makhana"]
+        self.assertEqual(makhana[5], "Vegan")
+        self.assertIn("oil", makhana[2].lower())
+        self.assertNotIn("ghee", makhana[2].lower())
+        self.assertNotIn("Dairy", makhana[6])
+        dal = recipes["Dal Tadka with Chapati"]
+        self.assertEqual(dal[5], "Vegetarian")
+        self.assertEqual(set(dal[6].split(",")), {"Gluten", "Dairy"})
+        self.assertEqual(recipes["Kadhi with Rice"][0], "Kadhi with Rice")
+        self.assertNotIn("Pakora", recipes)
+        self.assertEqual(recipes["Dhokla"][0], "Dhokla")
+        chilla = recipes["Besan Chilla with Mint Chutney"]
+        self.assertIn("mint", chilla[2].lower())
+        self.assertIn("lemon", chilla[2].lower())
+        self.assertIn("blend", chilla[3].lower())
+        ragi = recipes["Ragi Dosa"]
+        self.assertNotIn("chutney", ragi[1].lower())
+        self.assertNotIn("chutney", ragi[3].lower())
+
+    def test_recipe_allergy_filter_hides_unreviewed_metadata(self):
+        self.signup_and_login()
+        self.complete_profile([str(self.allergy_id("Peanut"))], diet="Vegan")
+        self.assertIn(b"Rajma Chawal", self.client.get("/suggestions").data)
+        import sqlite3
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                "UPDATE recipe_allergen_review SET reviewed=0 "
+                "WHERE recipe_id=(SELECT id FROM recipes WHERE name='Rajma Chawal')"
+            )
+        self.assertNotIn(b"Rajma Chawal", self.client.get("/suggestions").data)
+        self.assertIn(b"Sambar Rice", self.client.get("/suggestions").data)
+
+    def test_suggestions_handles_database_without_allergen_review_migration(self):
+        import sqlite3
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("DROP TABLE recipe_allergen_review")
+
+        self.signup_and_login()
+        self.complete_profile([str(self.allergy_id("No Known Allergies"))], diet="Vegan")
+        response = self.client.get("/suggestions")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b"Recipe allergy review data is not available", response.data)
+        self.assertIn(b"Vegetable Poha", response.data)
+
+        self.client.post(
+            "/profile",
+            data=self.profile_data(
+                dietary_preference="Vegan",
+                allergies=[str(self.allergy_id("Peanut"))],
+            ),
+        )
+        response = self.client.get("/suggestions")
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn(b"Vegetable Poha", response.data)
+
+    def test_recipe_title_corrections_preserve_catalogue_count_on_reseed(self):
+        import sqlite3
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("UPDATE recipes SET name='Kadhi Pakora with Rice' WHERE name='Kadhi with Rice'")
+            conn.execute("UPDATE recipes SET name='Dhokla with Green Chutney' WHERE name='Dhokla'")
+            seed_recipe_catalog(conn)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM recipes").fetchone()[0], 50)
+            names = {row[0] for row in conn.execute("SELECT name FROM recipes")}
+            self.assertEqual(len(names), 50)
+            self.assertIn("Kadhi with Rice", names)
+            self.assertIn("Dhokla", names)
+
     def test_profile_preference_and_allergy_changes_apply_to_suggestions(self):
         self.signup_and_login()
         self.complete_profile([str(self.allergy_id("Peanut"))], diet="Vegan")
@@ -246,14 +324,15 @@ class NutriTrackTests(unittest.TestCase):
             names = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             self.assertIn("user_identities", names)
             self.assertIn("recipe_allergens", names)
+            self.assertIn("recipe_allergen_review", names)
             self.assertIn("usda_meal_items", names)
             versions = [row[0] for row in conn.execute("SELECT version FROM schema_migrations ORDER BY version")]
-            self.assertEqual(versions, ["001_usda_meal_items.sql", "002_google_identities.sql", "003_recipe_allergens.sql", "004_recipe_catalog_fields.sql"])
+            self.assertEqual(versions, ["001_usda_meal_items.sql", "002_google_identities.sql", "003_recipe_allergens.sql", "004_recipe_catalog_fields.sql", "005_recipe_allergen_review.sql"])
             apply_migrations(conn)
             conn.execute("DELETE FROM schema_migrations")
             conn.commit()
             apply_migrations(conn)
-            self.assertEqual(conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0], 4)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0], 5)
         import os
         if os.environ.get("GOOGLE_CLIENT_ID") and os.environ.get("GOOGLE_CLIENT_SECRET"):
             self.assertIsNotNone(webapp.oauth.create_client("google"))

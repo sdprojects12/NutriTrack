@@ -8,6 +8,12 @@
   </div>
 </div>
 
+{% if not allergen_metadata_available %}
+<div class="card" role="status">
+  <p>Recipe allergy review data is not available in this database yet. Recipes are hidden when you have saved allergies until the database is updated. Allergen tags do not guarantee safety from undisclosed ingredients or cross-contact.</p>
+</div>
+{% endif %}
+
 <form method="get" action="{{ url_for('suggestions') }}" class="recipe-search-form" role="search">
   <label class="sr-only" for="recipe-search">Search recipes or ingredients</label>
   <input id="recipe-search" name="q" type="search" value="{{ search_query }}"
@@ -36,6 +42,7 @@
       <span class="recipe-meal-badge">{{ recipe['meal_type'] }}</span>
     </div>
     <p class="recipe-description">{{ recipe['description'] }}</p>
+    <p class="recipe-nutrition-note">Allergen tags are based on the listed ingredients and are not a guarantee against undisclosed ingredients or cross-contact. Check product labels.</p>
     <details class="recipe-details">
       <summary>Ingredients and preparation</summary>
       <p class="recipe-section-label">Ingredients</p>
