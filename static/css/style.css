@@ -104,6 +104,20 @@ a:hover { color: var(--green-700); }
 
 .page-subtitle { font-size: 14px; margin-top: 2px; }
 
+.skip-link {
+  position: absolute;
+  z-index: 30;
+  top: 8px;
+  left: 8px;
+  padding: 8px 12px;
+  transform: translateY(-160%);
+  background: var(--surface);
+  color: var(--ink-900);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+}
+.skip-link:focus { transform: translateY(0); }
+
 .history-filter { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .history-filter label { color: var(--ink-500); font-size: 13px; }
 .history-filter input, .usda-serving-select {
@@ -335,6 +349,18 @@ a:focus-visible {
   margin: 32px auto 0;
 }
 .placeholder-card h2 { font-size: 17px; margin-bottom: 8px; }
+
+.history-empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 40px 28px;
+}
+
+.history-empty-state h2 { margin: 0; }
+.history-empty-state p { max-width: 100%; }
+.history-empty-state .btn { margin-top: 2px; }
 
 /* ==========================================================================
    Auth pages
@@ -591,6 +617,9 @@ a:focus-visible {
 .profile-section .section-title { margin-bottom: 4px; }
 .profile-section .section-sub { margin-bottom: 0; }
 .profile-section-allergies { margin-top: 28px; }
+.profile-google-section { margin-top: 20px; }
+.inline-error { margin: 8px 0 0; color: var(--danger); font-size: 13px; }
+.inline-error[hidden] { display: none; }
 
 .field-group {
   display: grid;
@@ -855,6 +884,57 @@ a:focus-visible {
   margin-bottom: 2px;
 }
 
+.recipe-search-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 14px;
+  padding: 10px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+}
+
+.recipe-search-form input {
+  flex: 1;
+  min-width: 0;
+  min-height: 38px;
+  padding: 8px 11px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  color: var(--ink-900);
+  font: 14px var(--font-body);
+}
+
+.recipe-results-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+
+.recipe-results-toolbar .filter-bar { margin-bottom: 0; }
+.recipe-result-count { font-size: 12px; white-space: nowrap; }
+
+.recipe-details {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.recipe-details summary {
+  color: var(--green-700);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.recipe-details[open] summary { margin-bottom: 8px; }
+.recipe-details .recipe-section-label:first-of-type { margin-top: 4px; }
+
 .recipe-section-label {
   font-size: 11px;
   font-weight: 600;
@@ -900,6 +980,12 @@ a:focus-visible {
   letter-spacing: 0.03em;
 }
 
+.recipe-nutrition-note {
+  margin-top: 8px;
+  font-size: 11px;
+  color: var(--ink-500);
+}
+
 /* ==========================================================================
    Utility
    ========================================================================== */
@@ -939,6 +1025,10 @@ a:focus-visible {
   .google-link-row .btn { width: 100%; }
   .page-header { align-items: flex-start; }
   .page-header > .btn { width: 100%; }
+  .recipe-search-form { flex-wrap: wrap; }
+  .recipe-search-form input { flex-basis: 100%; }
+  .recipe-search-form .btn { flex: 1; }
+  .recipe-results-toolbar { align-items: flex-start; flex-direction: column; }
   .search-result-row { flex-wrap: wrap; }
   .search-result-info { min-width: 0; flex: 1 1 100%; }
   .search-result-row .usda-serving-select,

@@ -18,7 +18,11 @@
     <a class="btn btn-ghost btn-sm" href="{{ url_for('view_meal', meal_id=meal['id']) }}">View meal</a>
   </div>
   {% else %}
-  <div class="card"><p>No meals found{% if selected_date %} for {{ selected_date }}{% endif %}.</p></div>
+  <div class="card placeholder-card history-empty-state">
+    <h2>No meals found{% if selected_date %} for this date{% endif %}</h2>
+    <p>{% if selected_date %}There are no logged meals on {{ selected_date }}.{% else %}Your meal history will appear here after you log a meal.{% endif %}</p>
+    <a class="btn btn-primary btn-sm" href="{{ url_for('add_meal') }}">Log a meal</a>
+  </div>
   {% endfor %}
 </div>
 {% endblock %}

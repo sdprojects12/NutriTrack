@@ -2,6 +2,7 @@ import os
 import copy
 import hmac
 import math
+import re
 import secrets
 import sqlite3
 import time
@@ -14,19 +15,27 @@ from flask import (
     Flask, g, render_template, request, redirect, url_for, session, flash, jsonify, abort
 )
 from werkzeug.security import generate_password_hash, check_password_hash
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 load_dotenv()
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DATABASE = os.path.join(BASE_DIR, "nutritrack_v2.db")
+DATABASE = os.environ.get("DATABASE_PATH", os.path.join(BASE_DIR, "nutritrack_v2.db"))
 
 app = Flask(__name__)
-app.config["SECRET_KEY"] = os.environ.get("FLASK_SECRET_KEY") or secrets.token_hex(32)
+_secret_key = os.environ.get("FLASK_SECRET_KEY")
+if not _secret_key and os.environ.get("APP_ENV", "development").lower() == "production":
+    raise RuntimeError("FLASK_SECRET_KEY must be set when APP_ENV=production")
+app.config["SECRET_KEY"] = _secret_key or "local-development-only-change-me"
 app.config["DATABASE"] = DATABASE
 app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
-app.config["SESSION_COOKIE_SECURE"] = os.environ.get("FLASK_ENV") == "production"
+app.config["SESSION_COOKIE_SECURE"] = os.environ.get("APP_ENV", "development").lower() == "production"
+app.config["PREFERRED_URL_SCHEME"] = "https" if app.config["SESSION_COOKIE_SECURE"] else "http"
+if os.environ.get("TRUST_PROXY", "0") == "1":
+    # Enable only behind exactly one trusted reverse proxy.
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
 
 def csrf_token():
@@ -105,6 +114,10 @@ PROFILE_SETUP_EXEMPT_ENDPOINTS = {"profile", "logout", "google_callback", "stati
 
 def get_db():
     if "db" not in g:
+        if not os.path.isfile(app.config["DATABASE"]):
+            raise sqlite3.OperationalError(
+                "Configured database file is missing. Initialize a fresh database explicitly."
+            )
         g.db = sqlite3.connect(app.config["DATABASE"])
         g.db.row_factory = sqlite3.Row
         g.db.execute("PRAGMA foreign_keys = ON")
@@ -119,8 +132,8 @@ def close_db(exception=None):
 
 
 # The old init-db and seed-db commands intentionally are not registered here.
-# schema_v2.sql contains DROP TABLE statements and must NEVER be run against
-# the populated migrated database as part of normal application startup.
+# schema_v2_legacy_destructive.sql contains DROP TABLE statements and must
+# never be executed against any database.
 
 
 # ---------------------------------------------------------------------------
@@ -261,26 +274,52 @@ def signup():
                 error = f"An account with email '{email}' already exists."
 
         if error is None:
-            db.execute(
-                "INSERT INTO users (name, email, password_hash) VALUES (?, ?, ?)",
-                (name, email, generate_password_hash(password)),
-            )
-            db.commit()
-            user = db.execute(
-                "SELECT id FROM users WHERE email = ?", (email,)
-            ).fetchone()
-            # Create an empty profile row so later edits are simple UPDATEs.
-            db.execute(
-                "INSERT INTO profiles (user_id, dietary_preference) VALUES (?, ?)",
-                (user["id"], "Vegetarian"),
-            )
-            db.commit()
+            try:
+                with db:
+                    cursor = db.execute(
+                        "INSERT INTO users (name, email, password_hash) VALUES (?, ?, ?)",
+                        (name, email, generate_password_hash(password)),
+                    )
+                    db.execute(
+                        "INSERT INTO profiles (user_id, dietary_preference) VALUES (?, ?)",
+                        (cursor.lastrowid, "Vegetarian"),
+                    )
+            except sqlite3.IntegrityError:
+                flash("An account with that email could not be created.", "error")
+                return render_template("signup.html"), 409
             flash("Account created successfully. Please log in.", "success")
             return redirect(url_for("login"))
 
         flash(error, "error")
 
     return render_template("signup.html")
+
+
+@app.route("/health")
+def health():
+    try:
+        get_db().execute("SELECT 1").fetchone()
+    except sqlite3.Error:
+        app.logger.exception("Health check database query failed")
+        return jsonify(status="unavailable"), 503
+    return jsonify(status="ok")
+
+
+@app.route("/ready")
+def readiness():
+    """Check the database tables needed to serve application requests."""
+    try:
+        tables = {row[0] for row in get_db().execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchall()}
+        required = {"users", "profiles", "foods", "food_nutrition", "meals", "meal_items"}
+        missing = sorted(required - tables)
+        if missing:
+            return jsonify(status="not_ready", missing=missing), 503
+    except sqlite3.Error:
+        app.logger.exception("Readiness check failed")
+        return jsonify(status="unavailable"), 503
+    return jsonify(status="ready")
 
 
 @app.route("/login", methods=("GET", "POST"))
@@ -395,17 +434,22 @@ def google_callback():
             return redirect(url_for("login"))
         # Existing schema requires a password hash. This random value is
         # discarded and cannot be used as a password by the user.
-        cursor = db.execute(
-            "INSERT INTO users (name, email, password_hash) VALUES (?, ?, ?)",
-            (name, email, generate_password_hash(os.urandom(32).hex())),
-        )
-        user_id = cursor.lastrowid
-        db.execute("INSERT INTO profiles (user_id, dietary_preference) VALUES (?, ?)", (user_id, "Vegetarian"))
-        db.execute(
-            "INSERT INTO user_identities (user_id, provider, provider_subject) VALUES (?, 'google', ?)",
-            (user_id, subject),
-        )
-        db.commit()
+        try:
+            with db:
+                cursor = db.execute(
+                    "INSERT INTO users (name, email, password_hash) VALUES (?, ?, ?)",
+                    (name, email, generate_password_hash(os.urandom(32).hex())),
+                )
+                user_id = cursor.lastrowid
+                db.execute("INSERT INTO profiles (user_id, dietary_preference) VALUES (?, ?)", (user_id, "Vegetarian"))
+                db.execute(
+                    "INSERT INTO user_identities (user_id, provider, provider_subject) VALUES (?, 'google', ?)",
+                    (user_id, subject),
+                )
+        except sqlite3.IntegrityError:
+            app.logger.exception("Could not create Google-authenticated account")
+            flash("That Google account could not be linked. Please sign in and try linking it from your profile.", "error")
+            return redirect(url_for("login"))
         user = db.execute("SELECT id, name FROM users WHERE id = ?", (user_id,)).fetchone()
 
     session.clear()
@@ -439,6 +483,10 @@ def profile():
     user_profile = db.execute(
         "SELECT * FROM profiles WHERE user_id = ?", (user_id,)
     ).fetchone()
+    if user_profile is None:
+        db.execute("INSERT INTO profiles (user_id) VALUES (?)", (user_id,))
+        db.commit()
+        user_profile = db.execute("SELECT * FROM profiles WHERE user_id = ?", (user_id,)).fetchone()
     all_allergies = db.execute(
         "SELECT id, name FROM allergens ORDER BY name"
     ).fetchall()
@@ -452,26 +500,36 @@ def profile():
         "SELECT id FROM allergens WHERE name = ?", (NO_ALLERGY_LABEL,)
     ).fetchone()
     no_allergy_id = no_allergy_row["id"] if no_allergy_row else None
+    identity_table_exists = google_identity_table_exists(db)
+    google_linked = False
+    if identity_table_exists:
+        google_linked = db.execute(
+            "SELECT 1 FROM user_identities WHERE user_id = ? AND provider = 'google'",
+            (user_id,),
+        ).fetchone() is not None
+    display_name = g.user["name"]
 
     if request.method == "POST":
+        save_failed = False
         age_raw = request.form.get("age", "").strip()
         height_raw = request.form.get("height_cm", "").strip()
         weight_raw = request.form.get("weight_kg", "").strip()
         dietary_preference = request.form.get("dietary_preference", "")
         general_goal = request.form.get("general_goal", "").strip()
         submitted_allergy_ids = request.form.getlist("allergies")
-
-        # If "No Known Allergies" was checked alongside real allergies
-        # (e.g. JS disabled), the sentinel wins and the rest are dropped.
-        if no_allergy_id is not None and str(no_allergy_id) in submitted_allergy_ids:
-            submitted_allergy_ids = [str(no_allergy_id)]
+        display_name = request.form.get("name", "").strip()
 
         error = None
         age_val = height_val = weight_val = None
 
-        if not age_raw:
+        if not display_name:
+            error = "Display name is required."
+        elif len(display_name) > 120:
+            error = "Display name must be 120 characters or fewer."
+
+        if error is None and not age_raw:
             error = "Age is required."
-        else:
+        elif error is None:
             try:
                 age_val = int(age_raw)
                 if not (MINIMUM_USER_AGE <= age_val <= 120):
@@ -517,50 +575,73 @@ def profile():
             valid_allergy_ids = {row["id"] for row in all_allergies}
             if error is None and not submitted_ids.issubset(valid_allergy_ids):
                 error = "Please choose valid allergy options."
+            if error is None and no_allergy_id in submitted_ids and len(submitted_ids) != 1:
+                error = 'Choose "No Known Allergies" by itself, or select specific allergies.'
 
         if error is None:
-            db.execute(
-                """UPDATE profiles
-                   SET age = ?, height_cm = ?, weight_kg = ?,
-                       dietary_preference = ?, general_goal = ?,
-                       updated_at = CURRENT_TIMESTAMP
-                   WHERE user_id = ?""",
-                (age_val, height_val, weight_val, dietary_preference,
-                 general_goal, user_id),
-            )
-            db.execute("DELETE FROM user_allergies WHERE user_id = ?", (user_id,))
-            for allergy_id in submitted_ids:
-                db.execute(
-                    "INSERT INTO user_allergies (user_id, allergen_id) VALUES (?, ?)",
-                    (user_id, allergy_id),
-                )
-            db.commit()
+            try:
+                with db:
+                    db.execute(
+                        """UPDATE profiles
+                           SET age = ?, height_cm = ?, weight_kg = ?,
+                               dietary_preference = ?, general_goal = ?,
+                               updated_at = CURRENT_TIMESTAMP
+                           WHERE user_id = ?""",
+                        (age_val, height_val, weight_val, dietary_preference,
+                         general_goal, user_id),
+                    )
+                    db.execute("UPDATE users SET name = ? WHERE id = ?", (display_name, user_id))
+                    db.execute("DELETE FROM user_allergies WHERE user_id = ?", (user_id,))
+                    for allergy_id in submitted_ids:
+                        db.execute(
+                            "INSERT INTO user_allergies (user_id, allergen_id) VALUES (?, ?)",
+                            (user_id, allergy_id),
+                        )
+            except sqlite3.Error:
+                db.rollback()
+                save_failed = True
+                app.logger.exception("Profile update failed for user %s", user_id)
+                flash("Your profile could not be saved. Your previous settings are still in place; please try again.", "error")
+                user_profile = db.execute("SELECT * FROM profiles WHERE user_id = ?", (user_id,)).fetchone()
+                selected_allergy_ids = {
+                    row["allergen_id"] for row in db.execute(
+                        "SELECT allergen_id FROM user_allergies WHERE user_id = ?", (user_id,)
+                    ).fetchall()
+                }
+                display_name = g.user["name"]
+            else:
+                if not was_complete:
+                    flash("Profile completed! Welcome to NutriTrack.", "success")
+                    return redirect(url_for("dashboard"))
+                flash("Profile updated successfully.", "success")
+                return redirect(url_for("profile"))
 
-            if not was_complete:
-                flash("Profile completed! Welcome to NutriTrack.", "success")
-                return redirect(url_for("dashboard"))
-            flash("Profile updated successfully.", "success")
-            return redirect(url_for("profile"))
-
-        flash(error, "error")
-        # Re-display exactly what the user submitted rather than the
-        # stale DB values, so a validation error doesn't wipe their input.
-        user_profile = {
-            "age": age_raw,
-            "height_cm": height_raw,
-            "weight_kg": weight_raw,
-            "dietary_preference": dietary_preference,
-            "general_goal": general_goal,
-        }
-        selected_allergy_ids = {
-            int(i) for i in submitted_allergy_ids if str(i).isdigit()
-        }
+        if error is not None:
+            flash(error, "error")
+        if not save_failed:
+            # Re-display submitted values after validation errors so the user
+            # does not have to re-enter them. On save failure, retain the
+            # previously saved values loaded after rollback above.
+            user_profile = {
+                "age": age_raw,
+                "height_cm": height_raw,
+                "weight_kg": weight_raw,
+                "dietary_preference": dietary_preference,
+                "general_goal": general_goal,
+            }
+            selected_allergy_ids = {
+                int(i) for i in submitted_allergy_ids if str(i).isdigit()
+            }
 
     return render_template(
         "profile.html",
         profile=user_profile,
         all_allergies=all_allergies,
         selected_allergy_ids=selected_allergy_ids,
+        display_name=display_name,
+        email=g.user["email"],
+        google_linked=google_linked,
+        identity_table_exists=identity_table_exists,
         dietary_preferences=DIETARY_PREFERENCES,
         general_goals=GENERAL_GOALS,
         no_allergy_label=NO_ALLERGY_LABEL,
@@ -655,6 +736,22 @@ def dashboard():
         meal_nutrition=meal_nutrition,
     )
 
+def _sanitize_usda_error_body(body, api_key, search_query, max_length=1000):
+    """Keep diagnostics useful without recording credentials or user queries."""
+    text = str(body or "")
+    if api_key:
+        text = text.replace(api_key, "[REDACTED]")
+    if search_query:
+        text = re.sub(re.escape(search_query), "[SEARCH TERM REDACTED]", text, flags=re.IGNORECASE)
+    text = re.sub(
+        r"(?i)(api[_-]?key|access[_-]?token|token|secret|authorization)(\s*[=:]\s*|\"\s*:\s*\")([^,\s\"'&}]+)",
+        r"\1\2[REDACTED]",
+        text,
+    )
+    text = re.sub(r"https?://[^\s\"'<>]+", "[URL REDACTED]", text)
+    return text[:max_length]
+
+
 def search_usda_foods(query, limit=8):
     """Search USDA FoodData Central without modifying the local database.
 
@@ -665,6 +762,7 @@ def search_usda_foods(query, limit=8):
     if not api_key:
         app.logger.warning("USDA search skipped because USDA_API_KEY is not configured")
         return []
+    query = query[:100]
 
     cache_key = (query.casefold(), limit)
     now = time.monotonic()
@@ -672,17 +770,44 @@ def search_usda_foods(query, limit=8):
     if cached and cached[0] > now:
         return copy.deepcopy(cached[1])
     url = "https://api.nal.usda.gov/fdc/v1/foods/search"
+    params = [
+        ("api_key", api_key),
+        ("query", query),
+        ("pageSize", limit),
+        ("dataType", "Foundation"),
+        ("dataType", "SR Legacy"),
+        ("dataType", "Survey (FNDDS)"),
+    ]
     try:
-        response = requests.get(
-            url,
-            params={"api_key": api_key, "query": query, "pageSize": limit,
-                    "dataType": ["Foundation", "SR Legacy", "Survey (FNDDS)"]},
-            timeout=6,
+        response = requests.get(url, params=params, timeout=6)
+    except requests.Timeout:
+        app.logger.warning("USDA food search timed out")
+        return []
+    except requests.RequestException as error:
+        app.logger.warning("USDA food search request failed (%s)", type(error).__name__)
+        return []
+
+    if not 200 <= response.status_code < 300:
+        safe_body = _sanitize_usda_error_body(
+            response.text, api_key, query,
         )
-        response.raise_for_status()
+        app.logger.warning(
+            "USDA food search returned HTTP %s; response body: %s",
+            response.status_code,
+            safe_body,
+        )
+        return []
+    try:
         data = response.json()
-    except (requests.RequestException, ValueError):
-        app.logger.exception("USDA food search failed")
+    except ValueError:
+        app.logger.warning(
+            "USDA food search returned invalid JSON (HTTP %s)",
+            response.status_code,
+        )
+        return []
+
+    if not isinstance(data, dict) or not isinstance(data.get("foods", []), list):
+        app.logger.warning("USDA search returned an unexpected response shape")
         return []
 
     # USDA nutrient IDs are more stable than display names across data types.
@@ -690,15 +815,27 @@ def search_usda_foods(query, limit=8):
                     1003: "protein", 1005: "carbs", 1004: "fat", 1079: "fiber"}
     results = []
     for food in data.get("foods", []):
+        if not isinstance(food, dict):
+            continue
         nutrients = {}
-        for item in food.get("foodNutrients", []):
+        food_nutrients = food.get("foodNutrients") or []
+        if not isinstance(food_nutrients, list):
+            continue
+        for item in food_nutrients:
+            if not isinstance(item, dict):
+                continue
             nutrient_id = item.get("nutrientId")
             name = nutrient_ids.get(nutrient_id)
             amount = item.get("value", item.get("amount"))
             if name and amount is not None and name not in nutrients:
                 nutrients[name] = amount
         portions = []
-        for measure in food.get("foodMeasures", []) or []:
+        measures = food.get("foodMeasures") or []
+        if not isinstance(measures, list):
+            measures = []
+        for measure in measures:
+            if not isinstance(measure, dict):
+                continue
             grams = measure.get("gramWeight")
             label = measure.get("disseminationText")
             if grams and grams > 0 and label:
@@ -796,11 +933,20 @@ def get_usda_food_nutrition(fdc_id):
         )
         return None
 
+    if not isinstance(food, dict):
+        app.logger.warning("USDA returned an unexpected response for FDC ID %s", fdc_id)
+        return None
+
     nutrient_numbers = {"208": "calories", "957": "calories",
                         "203": "protein", "205": "carbs", "204": "fat",
                         "291": "fiber"}
     nutrients = {}
-    for item in food.get("foodNutrients", []):
+    food_nutrients = food.get("foodNutrients") or []
+    if not isinstance(food_nutrients, list):
+        return None
+    for item in food_nutrients:
+        if not isinstance(item, dict):
+            continue
         nutrient = item.get("nutrient", {})
         name = nutrient_numbers.get(str(nutrient.get("number", "")))
         amount = item.get("amount")
@@ -808,7 +954,12 @@ def get_usda_food_nutrition(fdc_id):
             nutrients.setdefault(name, amount)
 
     portions = []
-    for portion in food.get("foodPortions", []) or []:
+    portions_data = food.get("foodPortions") or []
+    if not isinstance(portions_data, list):
+        portions_data = []
+    for portion in portions_data:
+        if not isinstance(portion, dict):
+            continue
         grams = portion.get("gramWeight")
         label = portion.get("portionDescription") or portion.get("modifier")
         if grams and grams > 0 and label:
@@ -829,25 +980,46 @@ def get_usda_food_nutrition(fdc_id):
 
 
 def usda_allergens_clear(food, user_allergies):
-    """Fail closed when an external record cannot be checked for allergies."""
+    """Return True only when available USDA text has no selected allergen.
+
+    USDA search records are not guaranteed to include a complete allergen
+    declaration. When a user has saved allergies, missing ingredient and
+    allergen text is treated as unverifiable and therefore not safe to show.
+    This text scan is a screening aid, not a guarantee against cross-contact.
+    """
     if not user_allergies:
         return True
-    declaration = food.get("allergens")
-    if not declaration:
+
+    allergen_text = food.get("allergens")
+    ingredient_text = food.get("ingredients")
+    available_text = " ".join(
+        str(value) for value in (allergen_text, ingredient_text)
+        if isinstance(value, str) and value.strip()
+    )
+    if not available_text:
         return False
-    text = str(declaration).casefold()
+
+    import re
+
     aliases = {
-        "peanut": ("peanut",),
-        "tree nuts": ("tree nut", "almond", "walnut", "cashew", "pecan", "pistachio", "hazelnut"),
-        "dairy": ("milk", "dairy", "whey", "casein", "lactose"),
-        "gluten": ("gluten", "wheat", "barley", "rye"),
-        "soy": ("soy", "soya"),
-        "egg": ("egg",),
-        "sesame": ("sesame",),
-        "mustard": ("mustard",),
+        "peanut": ("peanuts?",),
+        "tree nuts": ("tree nuts?", "almonds?", "walnuts?", "cashews?", "pecans?",
+                      "pistachios?", "hazelnuts?", "macadamias?", "brazil nuts?"),
+        "dairy": ("milk", "dairy", "whey", "casein", "lactose", "butter",
+                  "cheese", "cream", "yogurts?", "yoghurts?"),
+        "gluten": ("gluten", "wheats?", "barleys?", "ryes?", "triticale"),
+        "soy": ("soya?", "soybeans?"),
+        "egg": ("eggs?", "albumin", "ovalbumin", "mayonnaise"),
+        "sesame": ("sesames?", "tahini"),
+        "mustard": ("mustards?",),
     }
-    return not any(alias in text for allergy in user_allergies
-                   for alias in aliases.get(allergy.casefold(), (allergy.casefold(),)))
+    text = available_text.casefold()
+    for allergy in user_allergies:
+        terms = aliases.get(allergy.casefold(), (re.escape(allergy.casefold()),))
+        for term in terms:
+            if re.search(r"(?<![a-z])" + term + r"(?![a-z])", text):
+                return False
+    return True
 
 @app.route("/api/foods/search")
 @login_required
@@ -855,6 +1027,7 @@ def api_food_search():
     query = request.args.get("q", "").strip()
     if len(query) < 2:
         return jsonify([])
+    query = query[:100]
 
     db = get_db()
     user_id = g.user["id"]
@@ -878,18 +1051,23 @@ def api_food_search():
 
     if request.args.get("source") == "usda":
         usda_results = search_usda_foods(query, limit=6)
-        usda_results = [
-            food for food in usda_results
-            if usda_food_matches_diet(food.get("name", ""), dietary_preference)
-        ]
+        filtered_results = []
         for food in usda_results:
+            if not usda_food_matches_diet(food.get("name", ""), dietary_preference):
+                continue
+
             food["allergy_check"] = usda_allergens_clear(food, user_allergies)
+            if user_allergies and not food["allergy_check"]:
+                # Do not show foods with a detected allergen or insufficient
+                # USDA text to screen the user's saved allergies.
+                continue
+
             food["allergy_note"] = (
-                "Allergen declaration available" if food["allergy_check"] and user_allergies
-                else "USDA does not provide a declaration for this record; allergen safety cannot be confirmed"
-                if user_allergies else "Check product label for allergens"
+                "No selected allergens detected in available USDA text; check the product label"
+                if user_allergies else "Check the product label for allergen information"
             )
-        return jsonify(usda_results)
+            filtered_results.append(food)
+        return jsonify(filtered_results)
 
     # Food types compatible with each dietary preference.
     diet_compatibility = {
@@ -1306,7 +1484,7 @@ def meal_history():
     return render_template("history.html", meals=meals, selected_date=selected_date)
 
 
-def get_filtered_recipe_suggestions(db, user_id, selected_type=""):
+def get_filtered_recipe_suggestions(db, user_id, selected_type="", search_query=""):
     profile_row = db.execute(
         "SELECT dietary_preference, general_goal FROM profiles WHERE user_id = ?", (user_id,)
     ).fetchone()
@@ -1323,15 +1501,41 @@ def get_filtered_recipe_suggestions(db, user_id, selected_type=""):
         if row["name"] != NO_ALLERGY_LABEL
     }
     placeholders = ",".join("?" * len(compatible_diets))
-    sql = f"SELECT * FROM recipes WHERE dietary_type IN ({placeholders})"
+    review_table_available = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='recipe_allergen_review'"
+    ).fetchone() is not None
+    review_column = (
+        "rar.reviewed AS allergen_metadata_reviewed"
+        if review_table_available else "0 AS allergen_metadata_reviewed"
+    )
+    review_join = (
+        "LEFT JOIN recipe_allergen_review rar ON rar.recipe_id = r.id"
+        if review_table_available else ""
+    )
+    sql = f"""SELECT r.*, rc.ingredients AS catalog_ingredients,
+                      {review_column},
+                      rc.calories AS catalog_calories,
+                      rc.protein_g AS catalog_protein_g,
+                      rc.carbohydrates_g AS catalog_carbohydrates_g,
+                      rc.fat_g AS catalog_fat_g
+               FROM recipes r LEFT JOIN recipe_catalog rc ON rc.recipe_id = r.id
+               {review_join}
+               WHERE r.dietary_type IN ({placeholders})"""
     params = list(compatible_diets)
     if selected_type:
-        sql += " AND meal_type = ?"
+        sql += " AND r.meal_type = ?"
         params.append(selected_type)
-    sql += " ORDER BY meal_type, name"
+    if search_query:
+        search_pattern = f"%{search_query.lower()}%"
+        sql += " AND (LOWER(r.name) LIKE ? OR LOWER(COALESCE(r.description, '')) LIKE ? OR LOWER(COALESCE(r.instructions, '')) LIKE ? OR LOWER(COALESCE(rc.ingredients, '')) LIKE ?)"
+        params.extend([search_pattern] * 4)
+    sql += " ORDER BY r.meal_type, r.name"
     candidates = db.execute(sql, params).fetchall()
 
     recipes = []
+    recipe_allergen_table = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='recipe_allergens'"
+    ).fetchone() is not None
     for recipe in candidates:
         recipe_id = recipe["id"]
         recipe_items = db.execute(
@@ -1351,6 +1555,14 @@ def get_filtered_recipe_suggestions(db, user_id, selected_type=""):
                    WHERE ri.recipe_id = ?""", (recipe_id,),
             ).fetchall()
         }
+        if recipe_allergen_table:
+            recipe_allergens.update(
+                row["name"] for row in db.execute(
+                    """SELECT a.name FROM recipe_allergens ra
+                       JOIN allergens a ON a.id = ra.allergen_id
+                       WHERE ra.recipe_id = ?""", (recipe_id,),
+                ).fetchall()
+            )
         ingredient_labels = []
         calories = protein = carbs = fat = 0.0
         has_nutrition = bool(recipe_items) and all(
@@ -1377,17 +1589,33 @@ def get_filtered_recipe_suggestions(db, user_id, selected_type=""):
             fat += (item["fat_g"] or 0) * factor
 
         recipe_dict = dict(recipe)
-        recipe_dict["ingredients"] = ", ".join(ingredient_labels) if ingredient_labels else "Ingredient details need to be updated for this recipe."
+        recipe_dict["ingredients"] = (
+            ", ".join(ingredient_labels)
+            if ingredient_labels else recipe["catalog_ingredients"] or "Ingredient details are unavailable."
+        )
         recipe_dict["has_structured_ingredients"] = bool(recipe_items)
         recipe_dict["description"] = recipe["description"] or ""
         recipe_dict["instructions"] = recipe["instructions"] or ""
-        recipe_dict["calories"] = round(calories, 2) if has_nutrition else None
-        recipe_dict["protein"] = round(protein, 2) if has_nutrition else None
-        recipe_dict["carbs"] = round(carbs, 2) if has_nutrition else None
-        recipe_dict["fat"] = round(fat, 2) if has_nutrition else None
-        if not (recipe_allergens & user_allergy_names):
+        if has_nutrition:
+            recipe_dict["calories"] = round(calories, 2)
+            recipe_dict["protein"] = round(protein, 2)
+            recipe_dict["carbs"] = round(carbs, 2)
+            recipe_dict["fat"] = round(fat, 2)
+            recipe_dict["nutrition_estimated"] = False
+        elif recipe["catalog_calories"] is not None:
+            recipe_dict["calories"] = recipe["catalog_calories"]
+            recipe_dict["protein"] = recipe["catalog_protein_g"]
+            recipe_dict["carbs"] = recipe["catalog_carbohydrates_g"]
+            recipe_dict["fat"] = recipe["catalog_fat_g"]
+            recipe_dict["nutrition_estimated"] = True
+        else:
+            recipe_dict["calories"] = None
+            recipe_dict["protein"] = recipe_dict["carbs"] = recipe_dict["fat"] = None
+            recipe_dict["nutrition_estimated"] = False
+        metadata_reviewed = recipe["allergen_metadata_reviewed"] == 1
+        if (not user_allergy_names or metadata_reviewed) and not (recipe_allergens & user_allergy_names):
             recipes.append(recipe_dict)
-    return recipes, dietary_preference, general_goal
+    return recipes, dietary_preference, general_goal, review_table_available
 
 
 @app.route("/suggestions")
@@ -1395,15 +1623,17 @@ def get_filtered_recipe_suggestions(db, user_id, selected_type=""):
 def suggestions():
     db = get_db()
     selected_type = request.args.get("type", "")
+    search_query = request.args.get("q", "").strip()[:100]
     if selected_type not in MEAL_TYPES:
         selected_type = ""
-    recipes, dietary_preference, general_goal = get_filtered_recipe_suggestions(
-        db, g.user["id"], selected_type
+    recipes, dietary_preference, general_goal, allergen_metadata_available = get_filtered_recipe_suggestions(
+        db, g.user["id"], selected_type, search_query
     )
     return render_template(
         "suggestions.html", recipes=recipes, meal_types=MEAL_TYPES,
         selected_type=selected_type, dietary_preference=dietary_preference,
-        general_goal=general_goal,
+        general_goal=general_goal, search_query=search_query,
+        allergen_metadata_available=allergen_metadata_available,
     )
 
 

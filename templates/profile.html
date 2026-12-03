@@ -14,21 +14,31 @@
 </div>
 
 <div class="card profile-card">
-  {% if not onboarding %}
+  <div class="profile-section">
+    <h2 class="section-title">Account Information</h2>
+    <p class="section-sub">Your display name appears in NutriTrack. Your login email cannot be changed here.</p>
+  </div>
+  <div class="form-grid profile-account-grid">
+    <div class="field-group"><label for="account-name">Display name</label><input type="text" id="account-name" name="name" maxlength="120" required value="{{ display_name }}" autocomplete="name" form="profile-form"></div>
+    <div class="field-group"><label for="account-email">Login email</label><input type="email" id="account-email" value="{{ email }}" readonly aria-readonly="true"></div>
+  </div>
+  <div class="profile-section profile-google-section"><h2 class="section-title">Google Account Connection</h2></div>
   <div class="google-link-row">
     <div class="google-link-copy">
       <strong>Google sign-in</strong>
-      <p class="section-sub">Connect Google to sign in without your NutriTrack password.</p>
+      {% if google_linked %}<p class="section-sub">A Google account is linked to this NutriTrack account.</p>
+      {% elif identity_table_exists %}<p class="section-sub">No Google account is linked. Connect one to sign in with Google.</p>
+      {% else %}<p class="section-sub">Google account status is unavailable until the identity migration is applied.</p>{% endif %}
     </div>
-    <a class="btn btn-secondary" href="{{ url_for('google_link') }}">Link Google</a>
+    {% if not google_linked %}<a class="btn btn-secondary" href="{{ url_for('google_link') }}">Link Google</a>{% endif %}
   </div>
-  {% endif %}
   <form method="post" class="form" id="profile-form">
     <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
     <div class="profile-section">
       <h2 class="section-title">Basic details</h2>
       <p class="section-sub">These details help personalize your nutrition tracking experience.</p>
     </div>
+    <div class="profile-section"><h2 class="section-title">Dietary Preferences and Nutrition Goal</h2><p class="section-sub">These settings filter food search and meal suggestions.</p></div>
     <div class="form-grid">
       <div class="field-group">
         <label for="age">Age</label>
@@ -70,7 +80,7 @@
       <h2 class="section-title">Allergies</h2>
     </div>
     <p class="section-sub">Select any that apply, or choose "No Known Allergies" — these filter foods and meal suggestions.</p>
-    <div class="allergy-grid">
+    <div class="allergy-grid" role="group" aria-label="Allergy selections" aria-describedby="allergy-error">
       {% for allergy in all_allergies %}
       <label class="allergy-chip {{ 'none-option' if allergy['name'] == no_allergy_label }}">
         <input type="checkbox" name="allergies" value="{{ allergy['id'] }}"
@@ -80,6 +90,7 @@
       </label>
       {% endfor %}
     </div>
+    <p id="allergy-error" class="inline-error" role="alert" aria-live="polite" hidden>Please select at least one allergy, or choose "No Known Allergies".</p>
 
     <div class="form-actions">
       <button type="submit" class="btn btn-primary">
@@ -111,13 +122,18 @@
     });
   }
 
+  var error = document.getElementById('allergy-error');
+  function showError(show) {
+    error.hidden = !show;
+    form.querySelectorAll('.allergy-chip input').forEach(function (input) { input.setAttribute('aria-invalid', show ? 'true' : 'false'); });
+  }
   form.addEventListener('submit', function (e) {
-    var anyChecked = form.querySelectorAll('.allergy-chip input:checked').length > 0;
-    if (!anyChecked) {
-      e.preventDefault();
-      alert('Please select at least one allergy, or choose "No Known Allergies".');
-    }
+    var checked = Array.prototype.slice.call(form.querySelectorAll('.allergy-chip input:checked'));
+    var valid = checked.length > 0 && !(noneBox && noneBox.checked && checked.length > 1);
+    showError(!valid);
+    if (!valid) { e.preventDefault(); form.querySelector('.allergy-chip input').focus(); }
   });
+  form.querySelectorAll('.allergy-chip input').forEach(function (input) { input.addEventListener('change', function () { showError(false); }); });
 })();
 </script>
 {% endblock %}
